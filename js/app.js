@@ -3,6 +3,7 @@
 
 import {
   TireModel, predictCorner, predictCornerTrajectory, adjustedHotTempC, cornerColdPressureBar,
+  PACE_NO_SOLUTION, PACE_OUTSIDE_SUPPORT,
 } from './model.js';
 import { renderPressureChart } from './chart.js';
 import { STRINGS, resolveLanguage } from './strings.js';
@@ -15,7 +16,7 @@ const STORAGE_KEY = 'tire-pressure-calculator/settings';
 // Stamped by the deploy workflow (.github/workflows/build-tire-pressure-web.yml)
 // from pyproject.toml; the repo copy keeps the placeholder, which renders
 // as "dev" locally.
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.4.0';
 
 const MODE_MANUAL = 0;
 const MODE_PREDICTION = 1;
@@ -140,6 +141,9 @@ const els = {
   targetLapLabel: $('targetLapLabel'), targetLapInput: $('targetLapInput'),
   compoundLabel: $('compoundLabel'), compoundSelect: $('compoundSelect'),
   lastUpdated: $('lastUpdated'),
+  gsiAttribution: $('gsiAttribution'),
+  carHint: $('carHint'),
+  paceFlag: $('paceFlag'),
 };
 
 // "Model data: 2026-10-02 14:23 JST · v1.1.1": the newest session in the
@@ -279,7 +283,13 @@ function cornerInputs(c) {
   };
 }
 
+// What the current prediction says about its entry, shared by the corners:
+// whether it reads a simulated row (GSI's attribution) and the simulated
+// pace curve's status at the lap time (a flag unless 'ok').
+let entryNotes = { usesSimulation: false, paceStatus: null };
+
 function refreshPredictions() {
+  entryNotes = { usesSimulation: false, paceStatus: null };
   for (const c of CORNERS) {
     predictions[c.id] = null;
     const inputs = cornerInputs(c);
@@ -287,10 +297,19 @@ function refreshPredictions() {
     try {
       const result = predictCorner(model, inputs);
       predictions[c.id] = result.predictedHotTempC;
+      entryNotes.usesSimulation ||= result.usesSimulation;
+      entryNotes.paceStatus ??= result.paceStatus;
     } catch {
       predictions[c.id] = null;
     }
   }
+}
+
+// The pace flag's string for a status, or null for none ('ok', no status).
+function paceFlagKey(status) {
+  if (status === PACE_NO_SOLUTION) return 'PaceNoSolution';
+  if (status === PACE_OUTSIDE_SUPPORT) return 'PaceOutsideSupport';
+  return null;
 }
 
 // ---- Preview charts ----
@@ -351,6 +370,8 @@ function applyStrings() {
   els.cloudLabel.textContent = t('CloudCover');
   els.targetLapLabel.textContent = t('TargetLapTime');
   els.compoundLabel.textContent = t('Compound');
+  els.gsiAttribution.textContent = t('GsiAttribution');
+  els.carHint.textContent = t('PickRawCarHint');
   fillCompoundSelects();
   renderLastUpdated();
 
@@ -524,6 +545,11 @@ function render() {
     els.targetLapInput.value = formatLapTime(p.TargetLapTimeS);
   }
   els.compoundSelect.value = p.Compound ?? '';
+  els.carHint.hidden = !(prediction && model?.isPooledSelection(p.Car));
+  const flag = prediction ? paceFlagKey(entryNotes.paceStatus) : null;
+  els.paceFlag.hidden = flag === null;
+  els.paceFlag.textContent = flag === null ? '' : t(flag);
+  els.gsiAttribution.hidden = !(prediction && entryNotes.usesSimulation);
 
   // Corner cards.
   for (const c of CORNERS) {
@@ -711,14 +737,17 @@ async function init() {
   if (model !== null) {
     const p = settings.Prediction;
     if (!p.Track || !model.availableTracks.includes(p.Track)) p.Track = model.availableTracks[0] ?? null;
-    // Resolve alias-pooled car names so a car saved before pooling
-    // (e.g. "KK-SII" -> "FJ") lands on its pooled entry, not the default.
-    if (p.Car) p.Car = model.resolveCar(p.Car);
-    if (!p.Car || !model.availableCars.includes(p.Car)) p.Car = model.availableCars[0] ?? null;
+    // A saved car is kept where the model offers it; a pooled name saved
+    // before its raw cars were listed (FJ) keeps working and stays in the
+    // list while selected; a raw name the model does not list resolves to
+    // its pooled car (e.g. "KK-SII" -> "FJ" on an artifact without raw-car
+    // entries).
+    p.Car = model.selectableCar(p.Car) ?? model.availableCars[0] ?? null;
+    const cars = p.Car && !model.availableCars.includes(p.Car)
+      ? [...model.availableCars, p.Car] : model.availableCars;
     fillSelect(els.trackSelect,
       model.availableTracks.map((v) => ({ value: v, label: v })), p.Track);
-    fillSelect(els.carSelect,
-      model.availableCars.map((v) => ({ value: v, label: v })), p.Car);
+    fillSelect(els.carSelect, cars.map((v) => ({ value: v, label: v })), p.Car);
     fillCompoundSelects();
     if (p.TargetLapTimeS === null) snapTargetLap();
     if (p.CloudCoverPct === null) p.CloudCoverPct = 50;
